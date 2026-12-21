@@ -687,6 +687,86 @@ const (
 	mcpNameHeader   = "Mcp-Name"
 )
 
+// singletonHeaderError reports a Streamable HTTP metadata header that arrived as
+// more than one field line. The header's values are deliberately not echoed.
+type singletonHeaderError struct {
+	name  string
+	count int
+}
+
+func (e *singletonHeaderError) Error() string {
+	return fmt.Sprintf("%s header must be sent at most once (got %d field lines)", e.name, e.count)
+}
+
+// admitSingletonHeaders checks that each named header carries at most one field
+// line. These MCP metadata headers (session id, protocol version, routing) are
+// single-valued: http.Header.Get returns only the first line, so a duplicate
+// would let the transport act on one value while an intermediary, logger, or
+// the handler (via HTTPHeadersFromContext) sees another. Omission is unchanged:
+// an absent header, or a single empty value, still reads as "not supplied" and
+// falls through to each header's own requirement rule. Other headers (Accept,
+// Mcp-Param-*, …) are not inspected and keep their multi-value semantics.
+func admitSingletonHeaders(h http.Header, names ...string) error {
+	for _, name := range names {
+		if n := len(h.Values(name)); n > 1 {
+			return &singletonHeaderError{name: name, count: n}
+		}
+	}
+	return nil
+}
+
+// streamablePOSTSingletonHeaders are the single-valued metadata headers a
+// Streamable HTTP POST may carry.
+var streamablePOSTSingletonHeaders = []string{
+	mcpSessionHeader,
+	protocol.HeaderProtocolVersion,
+	mcpMethodHeader,
+	mcpNameHeader,
+}
+
+// admitStreamableSessionRequest validates the metadata of a Streamable HTTP GET
+// or DELETE before it touches the SSE registry or the session store: the session
+// id and protocol version must each appear at most once, and a supplied
+// MCP-Protocol-Version must be a supported revision. It writes a 400 and returns
+// false on rejection.
+func admitStreamableSessionRequest(w http.ResponseWriter, r *http.Request) bool {
+	if err := admitSingletonHeaders(r.Header, mcpSessionHeader, protocol.HeaderProtocolVersion); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return false
+	}
+	if v := r.Header.Get(protocol.HeaderProtocolVersion); v != "" && !protocol.IsSupportedVersion(v) {
+		http.Error(w, "unsupported MCP-Protocol-Version", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// admitStreamablePOSTHeaders validates the MCP metadata headers of a Streamable
+// HTTP POST before a session is looked up or minted, or a handler runs. It
+// returns false when it has already written the error response.
+func admitStreamablePOSTHeaders(w http.ResponseWriter, r *http.Request, req *protocol.Request) bool {
+	// Single-valued metadata sent more than once is ambiguous, so this comes
+	// before any of these headers is read.
+	if err := admitSingletonHeaders(r.Header, streamablePOSTSingletonHeaders...); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(protocol.NewErrorResponse(req.ID,
+			protocol.NewHeaderMismatch(err.Error())))
+		return false
+	}
+
+	// Modern routing headers (MCP 2026-07-28): when supplied, Mcp-Method and
+	// Mcp-Name must agree with the body so intermediaries can trust them for
+	// routing. A disagreement is a -32020 JSON-RPC error carrying the request id.
+	if verr := validateRoutingHeaders(r, req); verr != nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.NewErrorResponse(req.ID, verr))
+		return false
+	}
+
+	return admitProtocolVersionHeader(w, r, req)
+}
+
 // streamableSessionData is the JSON blob stored against a Streamable HTTP
 // session id. ProtocolVersion is the initialize-negotiated revision, used to
 // decide whether subsequent POSTs must carry MCP-Protocol-Version.
@@ -739,34 +819,48 @@ func (h *HTTP) sessionProtocolVersion(ctx context.Context, sessionID string) str
 	return sd.ProtocolVersion
 }
 
-// checkProtocolVersionHeader enforces MCP-Protocol-Version (MCP 2025-06-18) on
-// Streamable HTTP POSTs. A present but unsupported value is HTTP 400. A missing
-// value is required for revisions ≥ 2025-06-18 (including the stateless
-// default) except initialize and server/discover, which are the version-probe
-// methods. Returns false when it has already written the error response.
-func (h *HTTP) checkProtocolVersionHeader(w http.ResponseWriter, r *http.Request, req *protocol.Request, sessionVer string) bool {
+// admitProtocolVersionHeader validates a supplied MCP-Protocol-Version (MCP
+// 2025-06-18) on a Streamable HTTP POST. It runs before session resolution so a
+// bad header never mints or persists a session. A present but unsupported value
+// is HTTP 400; a value disagreeing with the body's version is -32020. An absent
+// header passes here and is judged by requireProtocolVersionHeader once the
+// session's negotiated revision is known. Returns false when it has already
+// written the error response.
+func admitProtocolVersionHeader(w http.ResponseWriter, r *http.Request, req *protocol.Request) bool {
 	hdr := r.Header.Get(protocol.HeaderProtocolVersion)
-	bodyVer := protocolVersionFromBody(req)
-
-	if hdr != "" {
-		if !protocol.IsSupportedVersion(hdr) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(protocol.NewErrorResponse(req.ID,
-				protocol.NewUnsupportedProtocolVersion(protocol.SupportedVersions, hdr)))
-			return false
-		}
-		if bodyVer != "" && hdr != bodyVer {
-			// initialize body's protocolVersion is the client's *request*; the
-			// header should match that request, not the negotiated reply.
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(protocol.NewErrorResponse(req.ID,
-				protocol.NewHeaderMismatch(fmt.Sprintf(
-					"MCP-Protocol-Version header %q does not match body version %q", hdr, bodyVer))))
-			return false
-		}
+	if hdr == "" {
 		return true
 	}
+	if !protocol.IsSupportedVersion(hdr) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(protocol.NewErrorResponse(req.ID,
+			protocol.NewUnsupportedProtocolVersion(protocol.SupportedVersions, hdr)))
+		return false
+	}
+	if bodyVer := protocolVersionFromBody(req); bodyVer != "" && hdr != bodyVer {
+		// initialize body's protocolVersion is the client's *request*; the
+		// header should match that request, not the negotiated reply.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.NewErrorResponse(req.ID,
+			protocol.NewHeaderMismatch(fmt.Sprintf(
+				"MCP-Protocol-Version header %q does not match body version %q", hdr, bodyVer))))
+		return false
+	}
+	return true
+}
+
+// requireProtocolVersionHeader enforces the omission rule for
+// MCP-Protocol-Version: a missing value is required for revisions ≥ 2025-06-18
+// (including the stateless default) except initialize and server/discover, which
+// are the version-probe methods. A present value was already validated by
+// admitProtocolVersionHeader. Returns false when it has already written the
+// error response.
+func (h *HTTP) requireProtocolVersionHeader(w http.ResponseWriter, r *http.Request, req *protocol.Request, sessionVer string) bool {
+	if r.Header.Get(protocol.HeaderProtocolVersion) != "" {
+		return true
+	}
+	bodyVer := protocolVersionFromBody(req)
 
 	switch req.Method {
 	case protocol.MethodInitialize, protocol.MethodServerDiscover:
@@ -1006,12 +1100,7 @@ func (h *HTTP) handleStreamablePost(w http.ResponseWriter, r *http.Request, hand
 		return
 	}
 
-	// Modern routing headers (MCP 2026-07-28): when supplied, Mcp-Method and
-	// Mcp-Name must agree with the body so intermediaries can trust them for
-	// routing. A disagreement is a -32020 JSON-RPC error carrying the request id.
-	if verr := validateRoutingHeaders(r, &req); verr != nil {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(protocol.NewErrorResponse(req.ID, verr))
+	if !admitStreamablePOSTHeaders(w, r, &req) {
 		return
 	}
 
@@ -1024,7 +1113,7 @@ func (h *HTTP) handleStreamablePost(w http.ResponseWriter, r *http.Request, hand
 	if sessionID != "" {
 		sessionVer = h.sessionProtocolVersion(ctx, sessionID)
 	}
-	if !h.checkProtocolVersionHeader(w, r, &req, sessionVer) {
+	if !h.requireProtocolVersionHeader(w, r, &req, sessionVer) {
 		return
 	}
 
@@ -1259,6 +1348,10 @@ func (h *HTTP) handleStreamableGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !admitStreamableSessionRequest(w, r) {
+		return
+	}
+
 	ctx := r.Context()
 	if h.requestContextFn != nil {
 		ctx = h.requestContextFn(ctx, r)
@@ -1332,6 +1425,10 @@ func (h *HTTP) handleStreamableDelete(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+	}
+
+	if !admitStreamableSessionRequest(w, r) {
+		return
 	}
 
 	sessionID := r.Header.Get(mcpSessionHeader)

@@ -23,6 +23,15 @@ Planned as **v1.31.0** of `go.klarlabs.de/mote` and the final **v1.31.0** of
 - The OpenTelemetry instrumentation scope stays `go.klarlabs.de/mcp`, so
   existing dashboards and alerts keep matching.
 
+### Security
+
+- Streamable HTTP refuses a request that sends `Mcp-Session-Id`,
+  `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` more than once, with HTTP
+  400, before it looks up a session or runs a handler. It used to act on the
+  first value, while a proxy or the handler could see another (#184).
+- An unsupported `MCP-Protocol-Version` is refused before a session is created
+  on `initialize`, and on GET and DELETE as well as POST (#184).
+
 ### Documentation
 
 - Every Go snippet in README, docs, examples and the website is compiled in
